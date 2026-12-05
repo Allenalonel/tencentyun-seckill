@@ -1,7 +1,7 @@
 # tencentyun-seckill
 
 腾讯云轻量应用服务器秒杀脚本：扫码登录 → 库存检测 → 并发抢购 → 抢到弹付款。
-目标商品：`featured-202607` 会场轻量 4 核 4G（`bundle_budget_mc_lg4_01`）。
+目标商品：自动跟随跳转抓取最新活动会场的轻量 4 核 4G3M（`bundle_budget_mc_lg4_01`，默认兜底支持手动覆盖）。
 
 ```
 先跑 get_cookies.py 扫码登录（含人脸确认）
@@ -12,8 +12,9 @@
 
 | 文件 | 作用 |
 |---|---|
-| `get_cookies.py` | Playwright 扫码登录，保存 `cookies.json`，同步活动 URL + 人脸状态到 `config.json` |
-| `snap_up_server.py` | 抢购主程序：自检 → 对时等待 → 提前开打 → 并发重试 → 成功弹付款 |
+| `seckill_common.py` | 公共模块：自动解析活动页 `__NEXT_DATA__` 参数/场次、`g_tk` 计算、会话与人脸状态查询 |
+| `get_cookies.py` | Playwright 扫码登录（优先复用系统 Chrome/Edge），保存 `cookies.json`，同步活动 URL + 人脸状态到 `config.json` |
+| `snap_up_server.py` | 抢购主程序：自动锁定下一场 → `--check` 预检/自检 → UTC+8 对时等待 → 提前开打 → 并发重试 → 成功弹付款 |
 
 运行产生的文件（**不要上传到公开库**）：`cookies.json`（登录态）、`config.json`（自动同步配置）、`logs/`（运行日志）。
 
@@ -66,15 +67,32 @@
 
 ```bash
 pip install requests playwright
-playwright install chromium
 ```
+
+- Windows 下如果已安装 **Chrome** 或 **Edge**，无需再执行 `playwright install chromium`，`get_cookies.py` 会自动优先复用本机浏览器。
+- 若本机没有 Chrome/Edge 需要安装内置 Chromium，国内可使用镜像加速：
+  ```bash
+  # PowerShell
+  $env:PLAYWRIGHT_DOWNLOAD_HOST="https://npmmirror.com/mirrors/playwright"
+  playwright install chromium
+  ```
 
 ### 步骤
 
-1. **扫码登录**：`python get_cookies.py`，浏览器弹出来后扫码，顺手把人脸核身做了（没过会直接跳验证页），看到“浏览器已关闭”就行。
-2. **核对当期参数**：打开 `snap_up_server.py` 顶部 `CONFIG`，确认 `SECKILL_TIME_STR`、`ACTIVITY_ID`、`CHECK_ACT_ID`、`BUY_ACT_ID`、`BUSINESS.id` 是当期的（活动页每天可能变，需抓包或 Playwright 重采）。
-3. **提前 3 分钟运行**：`python snap_up_server.py`，看到 `✅ 人脸核身已通过` + `🕒 钟差已校准` 就可以等了，日志在 `logs/` 里。
+1. **预检最新参数（可选，不下单）**：`python snap_up_server.py --check`，自动从最新活动页 `__NEXT_DATA__` 拉取当期 `activity_id`、`act_id`、各场次 `business.id`、`goods_param` 与全量地域并校验时钟与登录态。
+2. **扫码登录**：`python get_cookies.py`，浏览器弹出来后扫码，顺手把人脸核身做了（没过会直接跳验证页），看到“浏览器已关闭”就行。
+3. **提前 3 分钟运行**：`python snap_up_server.py`（默认 `SECKILL_TIME_STR="AUTO"` 自动锁定下一场次），看到 `✅ 人脸核身已通过` + `🕒 钟差已校准` 就可以等了，日志在 `logs/` 里。
 4. **抢到付款**：脚本自动弹付款页，尽快付（超时订单会被释放）；若提示有未付单，先去订单中心处理。
+
+### 常用命令行参数
+
+| 参数 | 说明 | 示例 |
+|---|---|---|
+| `--check` | 只检不抢：输出最新场次、自动绑定参数与会话检查结果 | `python snap_up_server.py --check` |
+| `--time` | 手动指定场次时间（覆盖默认 `AUTO` 自动选场） | `python snap_up_server.py --time "2026-12-06 15:00:00"` |
+| `--regions` | 自定义下单地域优先级（`1`=广州、`4`=上海、`8`=北京） | `python snap_up_server.py --regions 8,4,1` |
+| `--sku` | 指定其他秒杀商品 SKU | `python snap_up_server.py --sku bundle_budget_mc_lg4_01` |
+| `--verbose` | 打印每次下单请求完整返回体 | `python snap_up_server.py --verbose` |
 
 ## 注意事项
 
@@ -82,7 +100,7 @@ playwright install chromium
 2. **人脸提前做**：开打时才报 `1100202` 神仙难救，登录流程里就会卡你一次。
 3. **`408` 连片是 IP 级限流**：脚本降速救不了，先切出口 IP 或冷却；单发探测回到 `1100136` 即解封。当天高频 hammer 过的号/IP，第二天都可能还在小黑屋。
 4. **`1101411` 是占坑不是没抢到**：说明已有未支付订单（超时没回包也可能建单成功），先付/先撤，否则所有新单全被挡。
-5. **敏感文件勿传**：`cookies.json`、`config.json`、`logs/` 含登录态和订单号，本库只收两个 `.py`。
-6. **每期必核对**：`ACTIVITY_ID`、`CHECK_ACT_ID`、`BUY_ACT_ID`、`BUSINESS.id`、开抢时间，会场一换就可能全变。
+5. **敏感文件勿传**：`cookies.json`、`config.json`、`logs/` 含登录态和订单号，仓库已添加 `.gitignore` 忽略，请勿强制上传。
+6. **参数自动同步与兜底**：`ACTIVITY_ID`、`act_id`、每场次的 `BUSINESS.id`、`goods_param` 及开抢时间现已默认从活动页 `__NEXT_DATA__` 自动解析；仅当官网页面结构大改导致在线解析失败时，才需核对 `CONFIG` 兜底字段。
 7. **超时≠失败**：网络超时时服务端可能已建单，看到超时多先去订单中心看一眼，别无脑重抢（会撞 `1101411`）。
 8. 仅供个人学习研究，抢到与否看库存和手速，脚本只解决“快”和“不断线”。
