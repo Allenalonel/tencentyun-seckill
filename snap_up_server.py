@@ -49,9 +49,12 @@ CONFIG: dict[str, Any] = {
     "SKU": "bundle_budget_mc_lg4_01",  # 轻量 4核4G3M (38元/年)
     "REGION_PRIORITY": [4, 8, 1],  # 4=上海, 8=北京, 1=广州
     # --- 开打策略 ---
-    "LEAD_MS": 1500,  # 提前抢跑毫秒数
+    "LEAD_MS": 0,  # 提前抢跑毫秒数(默认0=整点准时开打，可用 --lead 覆盖)
+    "CONCURRENCY": 1,  # 默认串行单发(1)，避免同账号并发撞 1100110 互斥锁和瞬间 408
+    "REGION_STAGGER_S": 0.12,  # 仅 CONCURRENCY>1 时生效: 同轮内各地域错峰间隔(秒)
     "RETRY_WINDOW_S": 30,  # 开闸后持续重试窗口(秒)
-    "BACKOFF_408_S": 1.5,  # 遇到 408/429 限流后的退避秒数
+    "EARLY_BACKOFF_408_S": 0.5,  # 开闸后前 3 秒内遇到 408 的短退避秒数
+    "BACKOFF_408_S": 1.5,  # 其余时段遇到 408/429 限流后的退避秒数
     "BUY_TIMEOUT_S": 3.0,  # 单次下单请求超时(秒)
     "ROUND_GAP_S": 0.35,  # 轮间基础间隔(秒)
     "ROUND_JITTER_S": 0.25,  # 轮间随机抖动上限(秒)
@@ -106,6 +109,7 @@ CODE_TAGS = {
     408: "限流",
     429: "限流",
     1100136: "未开闸/已售罄",
+    1100110: "并发锁冲突",
     1100201: "未实名",
     1100202: "需人脸",
     1100203: "主体不符",
@@ -538,31 +542,63 @@ def handle_success(payload: Any) -> None:
         print("ℹ️ 请前往控制台订单中心完成支付: https://console.cloud.tencent.com/expense/order")
 
 
+def _log_unknown_code(
+    code: int | str | None,
+    result: Any,
+    seen_unknown_codes: set[Any] | None,
+) -> None:
+    if (
+        code not in CODE_TAGS
+        and seen_unknown_codes is not None
+        and code not in seen_unknown_codes
+        and not CONFIG["VERBOSE"]
+    ):
+        seen_unknown_codes.add(code)
+        print(f"ℹ️ 首次遇到未知返回码 code={code}: {json.dumps(result, ensure_ascii=False)}")
+
+
 def buy_round(
     session: requests.Session,
     headers: dict[str, str],
     params: dict[str, Any],
     round_no: int,
+    seen_unknown_codes: set[Any] | None = None,
 ) -> tuple[str, str | None, dict[Any, int], Any]:
     region_ids = params["buy_regions"]
     if not region_ids:
         return "retry", "空地域列表", {}, None
 
+    concurrency = int(CONFIG["CONCURRENCY"])
     hist: Counter[Any] = Counter()
     hits: list[tuple[int | str | None, Any]] = []
-    with ThreadPoolExecutor(max_workers=len(region_ids)) as executor:
-        futures = {
-            executor.submit(buy_now, session, headers, params, rid): rid
-            for rid in region_ids
-        }
-        for future in as_completed(futures):
-            rid, result = future.result()
-            code = result_code(result)
-            if code == 0:
-                print(f"—— 第 {round_no} 轮 —— 🎉 抢购成功！{region_label(rid)}")
-                return "success", region_label(rid), dict(hist), result
-            hist[code] += 1
-            hits.append((code, result))
+
+    if concurrency <= 1:
+        rid = region_ids[(round_no - 1) % len(region_ids)]
+        _, result = buy_now(session, headers, params, rid)
+        code = result_code(result)
+        if code == 0:
+            print(f"—— 第 {round_no} 轮 —— 🎉 抢购成功！{region_label(rid)}")
+            return "success", region_label(rid), {0: 1}, result
+        _log_unknown_code(code, result, seen_unknown_codes)
+        hist[code] += 1
+        hits.append((code, result))
+    else:
+        stagger = float(CONFIG["REGION_STAGGER_S"])
+        with ThreadPoolExecutor(max_workers=min(concurrency, len(region_ids))) as executor:
+            futures = {}
+            for idx, rid in enumerate(region_ids):
+                if idx > 0 and stagger > 0:
+                    time.sleep(stagger)
+                futures[executor.submit(buy_now, session, headers, params, rid)] = rid
+            for future in as_completed(futures):
+                rid, result = future.result()
+                code = result_code(result)
+                if code == 0:
+                    print(f"—— 第 {round_no} 轮 —— 🎉 抢购成功！{region_label(rid)}")
+                    return "success", region_label(rid), dict(hist), result
+                _log_unknown_code(code, result, seen_unknown_codes)
+                hist[code] += 1
+                hits.append((code, result))
 
     print(f"—— 第 {round_no} 轮 —— {hist_line(hist)}")
     for code, result in hits:
@@ -616,6 +652,24 @@ def parse_args() -> argparse.Namespace:
         help=f"目标商品 SKU（默认 {CONFIG['SKU']}）",
     )
     parser.add_argument(
+        "--lead",
+        type=int,
+        default=None,
+        help=f"提前开打毫秒数（默认 {CONFIG['LEAD_MS']}ms）",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help=f"单轮并发数（默认 {CONFIG['CONCURRENCY']} 串行单发，避免 1100110 互斥锁与 408）",
+    )
+    parser.add_argument(
+        "--stagger",
+        type=float,
+        default=None,
+        help=f"CONCURRENCY>1 时同轮内各地域错峰间隔秒数（默认 {CONFIG['REGION_STAGGER_S']}）",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="打印每次 do-goods 的完整返回体",
@@ -629,6 +683,12 @@ def main() -> int:
 
     if args.verbose:
         CONFIG["VERBOSE"] = True
+    if args.lead is not None:
+        CONFIG["LEAD_MS"] = args.lead
+    if args.concurrency is not None:
+        CONFIG["CONCURRENCY"] = max(1, args.concurrency)
+    if args.stagger is not None:
+        CONFIG["REGION_STAGGER_S"] = max(0.0, args.stagger)
     target_time_str = args.seckill_time or CONFIG["SECKILL_TIME_STR"]
     target_sku = args.sku or CONFIG["SKU"]
     if args.regions:
@@ -701,10 +761,13 @@ def main() -> int:
     deadline_ms = seckill_ms + int(CONFIG["RETRY_WINDOW_S"]) * 1000
     round_no = 0
     totals: Counter[Any] = Counter()
+    seen_unknown_codes: set[Any] = set()
 
     while True:
         round_no += 1
-        outcome, detail, hist, payload = buy_round(session, headers, params, round_no)
+        outcome, detail, hist, payload = buy_round(
+            session, headers, params, round_no, seen_unknown_codes
+        )
         totals.update(hist)
 
         if outcome == "success":
@@ -717,6 +780,17 @@ def main() -> int:
             print(f"🛑 {detail}，停止重试")
             break
         if outcome == "rate_limited":
+            cur_ms = now_ms()
+            if cur_ms < seckill_ms:
+                wait_s = max(0.05, (seckill_ms - cur_ms - 50) / 1000.0)
+                print(f"🐢 {detail}，未到开闸点，短等 {wait_s:.2f}s 在整点前再打")
+                time.sleep(wait_s)
+                continue
+            if cur_ms < seckill_ms + 3000:
+                early_backoff = float(CONFIG["EARLY_BACKOFF_408_S"])
+                print(f"🐢 {detail}，开闸黄金 3s 内短退避 {early_backoff}s 后继续")
+                time.sleep(early_backoff)
+                continue
             backoff = float(CONFIG["BACKOFF_408_S"])
             print(f"🐢 {detail}，退避 {backoff}s 后继续")
             time.sleep(backoff)
@@ -726,6 +800,8 @@ def main() -> int:
             break
 
         gap = float(CONFIG["ROUND_GAP_S"]) + random.uniform(0, float(CONFIG["ROUND_JITTER_S"]))
+        if now_ms() < seckill_ms:
+            gap = min(gap, max(0.05, (seckill_ms - now_ms()) / 1000.0))
         time.sleep(gap)
 
     if totals:

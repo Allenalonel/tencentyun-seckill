@@ -56,7 +56,8 @@
 | `0` | 下单成功 | 停，弹付款 |
 | `1100202` | 要人脸核身 | 停（开抢前预检已提前预警） |
 | `1101411` | 有未支付订单占坑 | 停，弹订单页（先付/先撤才能再抢） |
-| `408` | 频率过快 | 退避 1.5 秒继续 |
+| `408` | 频率过快 | 开闸前 3 秒内短退避 0.5 秒，之后退避 1.5 秒 |
+| `1100110` | 并发锁冲突（同账号上一请求未处理完） | 默认串行单发（`CONCURRENCY=1`）规避，直接继续下一轮 |
 | `1100205` | 系统繁忙 | 继续 |
 | `1100136` | 不在抢购时间 | 继续（提前开枪的正常回音） |
 | `CSRF-ERROR` / `NOT-LOGINED` | 会话失效 | 停，重新扫码 |
@@ -81,7 +82,7 @@ pip install requests playwright
 
 1. **预检最新参数（可选，不下单）**：`python snap_up_server.py --check`，自动从最新活动页 `__NEXT_DATA__` 拉取当期 `activity_id`、`act_id`、各场次 `business.id`、`goods_param` 与全量地域并校验时钟与登录态。
 2. **扫码登录**：`python get_cookies.py`，浏览器弹出来后扫码，顺手把人脸核身做了（没过会直接跳验证页），看到“浏览器已关闭”就行。
-3. **提前 3 分钟运行**：`python snap_up_server.py`（默认 `SECKILL_TIME_STR="AUTO"` 自动锁定下一场次），看到 `✅ 人脸核身已通过` + `🕒 钟差已校准` 就可以等了，日志在 `logs/` 里。
+3. **提前 3 分钟运行**：`python snap_up_server.py`（默认 `SECKILL_TIME_STR="AUTO"` 自动锁定下一场次，`LEAD_MS=0` + `CONCURRENCY=1` 整点串行单发防 `1100110` 与 `408`），看到 `✅ 人脸核身已通过` + `🕒 钟差已校准` 就可以等了，日志在 `logs/` 里。
 4. **抢到付款**：脚本自动弹付款页，尽快付（超时订单会被释放）；若提示有未付单，先去订单中心处理。
 
 ### 常用命令行参数
@@ -90,7 +91,9 @@ pip install requests playwright
 |---|---|---|
 | `--check` | 只检不抢：输出最新场次、自动绑定参数与会话检查结果 | `python snap_up_server.py --check` |
 | `--time` | 手动指定场次时间（覆盖默认 `AUTO` 自动选场） | `python snap_up_server.py --time "2026-12-06 15:00:00"` |
-| `--regions` | 自定义下单地域优先级（`1`=广州、`4`=上海、`8`=北京） | `python snap_up_server.py --regions 8,4,1` |
+| `--regions` | 自定义下单地域优先级（`1`=广州、`4`=上海、`8`=北京） | `python snap_up_server.py --regions 4` |
+| `--lead` | 提前开打毫秒数（默认 `0` 整点准时发第一发） | `python snap_up_server.py --lead 200` |
+| `--concurrency` | 单轮并发数（默认 `1` 串行单发防 `1100110`/`408`） | `python snap_up_server.py --concurrency 3` |
 | `--sku` | 指定其他秒杀商品 SKU | `python snap_up_server.py --sku bundle_budget_mc_lg4_01` |
 | `--verbose` | 打印每次下单请求完整返回体 | `python snap_up_server.py --verbose` |
 
